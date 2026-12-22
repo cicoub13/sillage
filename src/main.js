@@ -1,9 +1,8 @@
 import * as THREE from 'three';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
-import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { Pass, FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
-import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { createTrack } from './track.js';
 import { createWorld } from './world.js';
 import { createCraftModel } from './craft.js';
@@ -21,10 +20,35 @@ renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 0.95;
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(68, 1, 0.5, 6000);
-const composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 }));
-composer.addPass(new RenderPass(scene, camera));
-composer.addPass(new UnrealBloomPass(new THREE.Vector2(1, 1), 0.45, 0.5, 1));
-// Objectif : flou de vitesse radial, vignettage, grain.
+const composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false }));
+
+// Seule la scène est anticrénelée ; les passes plein écran travaillent sur l'image résolue.
+class ScenePass extends Pass {
+  target = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 2 }); // 4 coûte 2 ms de plus, sans gain visible en haute densité
+  copy = new FullScreenQuad(new THREE.ShaderMaterial({
+    uniforms: { map: { value: this.target.texture } }, depthTest: false, depthWrite: false,
+    vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0., 1.); }',
+    fragmentShader: 'varying vec2 vUv; uniform sampler2D map; void main(){ gl_FragColor = texture2D(map, vUv); }',
+  }));
+  needsSwap = false;
+  setSize(w, h) { this.target.setSize(w, h); }
+  render(renderer, writeBuffer, readBuffer) {
+    renderer.setRenderTarget(this.target);
+    renderer.clear();
+    renderer.render(scene, camera);
+    renderer.setRenderTarget(readBuffer);
+    this.copy.render(renderer);
+  }
+}
+composer.addPass(new ScenePass());
+
+// Halo calculé en quart de résolution : il est flou par nature.
+const bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.45, 0.35, 1);
+const bloomSize = bloom.setSize.bind(bloom);
+bloom.setSize = (w, h) => bloomSize(w / 2, h / 2);
+composer.addPass(bloom);
+
+// Objectif : flou de vitesse radial, vignettage, grain, puis rendu final des couleurs.
 const lens = new ShaderPass({
   uniforms: { tDiffuse: { value: null }, blur: { value: 0 }, seed: { value: 0 } },
   vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.); }',
@@ -34,13 +58,15 @@ const lens = new ShaderPass({
       vec2 d = vUv - .5; float r = dot(d, d);
       vec2 dir = d * blur * smoothstep(.02, .3, r); float j = h(vUv * 900.);
       vec3 c = vec3(0.);
-      for (int i = 0; i < 10; i++) c += texture2D(tDiffuse, vUv - dir * (float(i) + j) / 10.).rgb;
-      c *= .1 * (1. - smoothstep(.12, .75, r) * .6);
+      if (dot(dir, dir) < 1e-6) c = texture2D(tDiffuse, vUv).rgb; // centre net : une seule lecture
+      else { for (int i = 0; i < 8; i++) c += texture2D(tDiffuse, vUv - dir * (float(i) + j) / 8.).rgb; c *= .125; }
+      c *= (1. - smoothstep(.12, .75, r) * .6);
       gl_FragColor = vec4(c * (.965 + .07 * h(vUv * 700. + 3.)), 1.);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
     }`,
 });
 composer.addPass(lens);
-composer.addPass(new OutputPass());
 function resize() {
   renderer.setSize(innerWidth, innerHeight, false);
   composer.setPixelRatio(renderer.getPixelRatio());
@@ -376,9 +402,24 @@ function tick(dt) {
   }
 }
 
+// Résolution adaptative : si la machine ne suit pas, on réduit les pixels plutôt que la fluidité.
+let slow = 0, frames = 0;
+function adapt(ms) {
+  if (state !== 'race' || document.hidden || ms > 200) return;
+  frames++;
+  if (ms > 20) slow++;
+  if (frames < 90) return;
+  if (slow > 45 && renderer.getPixelRatio() > 0.8) {
+    renderer.setPixelRatio(Math.max(0.8, renderer.getPixelRatio() * 0.85));
+    resize();
+  }
+  frames = slow = 0;
+}
+
 let last = performance.now();
 renderer.setAnimationLoop((now) => {
   const dt = Math.min(0.05, (now - last) / 1000);
+  adapt(now - last);
   last = now;
   if (state !== 'pause') tick(dt);
   composer.render(dt);
@@ -389,7 +430,7 @@ show('menu');
 
 if (import.meta.env.DEV) {
   window.game = {
-    get race() { return race; }, get audio() { return audio; }, get state() { return state; }, start, renderer, track, GameAudio, PILOTS,
+    get race() { return race; }, get audio() { return audio; }, get state() { return state; }, start, renderer, composer, scene, track, GameAudio, PILOTS,
     advance(seconds) { for (let t = 0; t < seconds; t += 1 / 60) tick(1 / 60); composer.render(); },
   };
 }

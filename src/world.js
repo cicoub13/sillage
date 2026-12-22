@@ -255,7 +255,6 @@ export function createWorld(scene, track, renderer) {
       crowd.setMatrixAt(i, m4.makeTranslation(x, y + hash(i) * 0.6, z));
       crowd.setColorAt(i, color.setHex(tones[Math.floor(hash(i, 2) * tones.length)]));
     });
-    crowd.frustumCulled = false;
     scene.add(crowd);
   }
 
