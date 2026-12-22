@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SILLAGE — Grand Prix de Verrane</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='10' cy='16' r='7' fill='none' stroke='%23ff6b4a' stroke-width='4'/><circle cx='22' cy='16' r='7' fill='none' stroke='%234fe0c0' stroke-width='4'/></svg>">
+  <link rel="stylesheet" href="/src/style.css">
+</head>
+<body>
+  <canvas id="view"></canvas>
+
+  <section id="hud" hidden>
+    <canvas id="rankView"></canvas>
+    <ol id="board"></ol>
+    <canvas id="clockView"></canvas>
+    <canvas id="mapView"></canvas>
+    <canvas id="dashView"></canvas>
+    <div id="message" role="status"></div>
+  </section>
+
+  <section id="menu" class="screen">
+    <header><h1>Sillage</h1><p>Grand Prix de Verrane, trois tours</p></header>
+    <div class="garage">
+      <button id="prev" aria-label="Attelage précédent">‹</button>
+      <div class="card"><h2 id="craftName"></h2><p id="pilotName"></p><p id="bio"></p><dl id="stats"></dl></div>
+      <button id="next" aria-label="Attelage suivant">›</button>
+    </div>
+    <button id="start" class="primary">Prendre le départ</button>
+    <div class="keys">
+      <span><kbd>Z</kbd><kbd>S</kbd> ou <kbd>↑</kbd><kbd>↓</kbd> gaz, frein</span>
+      <span><kbd>Q</kbd><kbd>D</kbd> ou <kbd>←</kbd><kbd>→</kbd> diriger</span>
+      <span><kbd>Espace</kbd> surpoussée</span>
+      <span><kbd>Maj</kbd> dérapage</span>
+      <span><kbd>R</kbd> réparer</span>
+      <span><kbd>Échap</kbd> pause</span>
+    </div>
+    <p class="tip">Au casque, vous entendrez les rivaux arriver et les parois se rapprocher.</p>
+  </section>
+
+  <section id="pause" class="screen" hidden>
+    <h2>Pause</h2>
+    <button id="resume" class="primary">Reprendre</button>
+    <button id="quit">Quitter la course</button>
+  </section>
+
+  <section id="results" class="screen" hidden>
+    <h2 id="verdict"></h2>
+    <table id="table"></table>
+    <button id="again" class="primary">Recourir</button>
+    <button id="back">Changer d'attelage</button>
+  </section>
+
+  <div id="volumes" class="volumes">
+    <label>Son <input id="volMaster" type="range" min="0" max="1" step="0.01" value="0.8"></label>
+  </div>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
