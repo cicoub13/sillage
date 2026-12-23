@@ -1,11 +1,11 @@
 import * as THREE from 'three';
-import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
-import { Pass, FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
-import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
-import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { createTrack } from './track.js';
 import { createWorld } from './world.js';
 import { createCraftModel } from './craft.js';
+import { createPipeline } from './pipeline.js';
+import { bakeEnvironment } from './sky.js';
+import { bakeSurfaces } from './surfaces.js';
+import { shared, WORLD_GLSL } from './gbuffer.js';
 import { createRace, stepRace, ranking, IDLE } from './race.js';
 import { GameAudio } from './audio.js';
 import { createExplosions } from './explosion.js';
@@ -16,61 +16,14 @@ import { clamp } from './noise.js';
 const renderer = new THREE.WebGLRenderer({ canvas: $('view'), powerPreference: 'high-performance' });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
 renderer.shadowMap.enabled = true;
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 0.95;
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(68, 1, 0.5, 6000);
-const composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false }));
-
-// Seule la scène est anticrénelée ; les passes plein écran travaillent sur l'image résolue.
-class ScenePass extends Pass {
-  target = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 2 }); // 4 coûte 2 ms de plus, sans gain visible en haute densité
-  copy = new FullScreenQuad(new THREE.ShaderMaterial({
-    uniforms: { map: { value: this.target.texture } }, depthTest: false, depthWrite: false,
-    vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0., 1.); }',
-    fragmentShader: 'varying vec2 vUv; uniform sampler2D map; void main(){ gl_FragColor = texture2D(map, vUv); }',
-  }));
-  needsSwap = false;
-  setSize(w, h) { this.target.setSize(w, h); }
-  render(renderer, writeBuffer, readBuffer) {
-    renderer.setRenderTarget(this.target);
-    renderer.clear();
-    renderer.render(scene, camera);
-    renderer.setRenderTarget(readBuffer);
-    this.copy.render(renderer);
-  }
-}
-composer.addPass(new ScenePass());
-
-// Halo calculé en quart de résolution : il est flou par nature.
-const bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.45, 0.35, 1);
-const bloomSize = bloom.setSize.bind(bloom);
-bloom.setSize = (w, h) => bloomSize(w / 2, h / 2);
-composer.addPass(bloom);
-
-// Objectif : flou de vitesse radial, vignettage, grain, puis rendu final des couleurs.
-const lens = new ShaderPass({
-  uniforms: { tDiffuse: { value: null }, blur: { value: 0 }, seed: { value: 0 } },
-  vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.); }',
-  fragmentShader: `varying vec2 vUv; uniform sampler2D tDiffuse; uniform float blur, seed;
-    float h(vec2 p){ return fract(sin(dot(p, vec2(12.9, 78.2)) + seed) * 43758.5); }
-    void main(){
-      vec2 d = vUv - .5; float r = dot(d, d);
-      vec2 dir = d * blur * smoothstep(.02, .3, r); float j = h(vUv * 900.);
-      vec3 c = vec3(0.);
-      if (dot(dir, dir) < 1e-6) c = texture2D(tDiffuse, vUv).rgb; // centre net : une seule lecture
-      else { for (int i = 0; i < 8; i++) c += texture2D(tDiffuse, vUv - dir * (float(i) + j) / 8.).rgb; c *= .125; }
-      c *= (1. - smoothstep(.12, .75, r) * .6);
-      gl_FragColor = vec4(c * (.965 + .07 * h(vUv * 700. + 3.)), 1.);
-      #include <tonemapping_fragment>
-      #include <colorspace_fragment>
-    }`,
-});
-composer.addPass(lens);
+scene.environment = bakeEnvironment(renderer);
+const surfaces = bakeSurfaces(renderer);
+const pipeline = createPipeline(renderer, scene, camera, scene.environment);
 function resize() {
   renderer.setSize(innerWidth, innerHeight, false);
-  composer.setPixelRatio(renderer.getPixelRatio());
-  composer.setSize(innerWidth, innerHeight);
+  pipeline.setSize(renderer.domElement.width, renderer.domElement.height);
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
 }
@@ -78,13 +31,14 @@ addEventListener('resize', resize);
 resize();
 
 const track = createTrack();
-const world = createWorld(scene, track, renderer);
+const world = createWorld(scene, track, renderer, surfaces);
 const hud = createHud(track);
-const models = new Map(PILOTS.map((p) => [p, createCraftModel(p)]));
+const models = new Map(PILOTS.map((p) => [p, createCraftModel(p, surfaces)]));
 for (const m of models.values()) scene.add(m.root);
 const dust = createDust();
-const explosions = createExplosions(scene);
+const explosions = createExplosions(scene, surfaces);
 const motes = createMotes();
+pipeline.sortLayers();
 
 let audio = null; // créé au premier geste (politique autoplay)
 let state = 'menu', selected = 0, race, count = 0, clock = 0, shake = 0, zone = null, endAt = 0;
@@ -218,11 +172,13 @@ function createDust() {
   g.setAttribute('position', new THREE.BufferAttribute(p, 3));
   g.setAttribute('life', new THREE.BufferAttribute(a, 1));
   const points = new THREE.Points(g, new THREE.ShaderMaterial({
-    transparent: true, depthWrite: false,
-    vertexShader: 'attribute float life; varying float l; void main(){ l = life; vec4 m = modelViewMatrix * vec4(position,1.); gl_Position = projectionMatrix * m; gl_PointSize = min(160., (3. + (1. - life) * 9.) * 520. / -m.z); }',
-    fragmentShader: `varying float l; void main(){ float r = length(gl_PointCoord - .5) * 2.; if (l <= 0. || r > 1.) discard;
-      gl_FragColor = vec4(.62, .5, .4, (1. - r) * l * .22);
-      #include <colorspace_fragment>
+    transparent: true, depthWrite: false, uniforms: { ...shared },
+    vertexShader: `attribute float life; varying float l; varying vec3 light; varying float z; ${WORLD_GLSL}
+      void main(){ l = life; vec3 e = enclosure(position); light = BOUNCE * (1. - e.y) + vec3(.34,.33,.4) * e.x + SUN_COLOR * .13 * farShadow(position) + lampLight(position, e);
+      vec4 m = modelViewMatrix * vec4(position,1.); z = -m.z; gl_Position = projectionMatrix * m; gl_PointSize = min(160., (3. + (1. - life) * 9.) * 520. / -m.z); }`,
+    fragmentShader: `varying float l; varying vec3 light; varying float z; uniform sampler2D sceneDepth; uniform vec2 resolution; void main(){ float r = length(gl_PointCoord - .5) * 2.; if (l <= 0. || r > 1.) discard;
+      float soft = clamp((texture2D(sceneDepth, gl_FragCoord.xy / resolution).a - z) / 1.5 + .2, 0., 1.);
+      gl_FragColor = vec4(vec3(.72, .58, .46) * light, (1. - r) * l * .26 * soft);
     }`,
   }));
   points.frustumCulled = false;
@@ -393,9 +349,8 @@ function tick(dt) {
     const p = listener.rel(c);
     if (p.z > -4 && p.z < 22 && Math.abs(p.x) < 8) models.get(c.pilot).root.visible = false;
   }
-  lens.uniforms.blur.value = state === 'menu' ? 0 : clamp((race.player.v - 90) / 210, 0, 1) * 0.12;
-  lens.uniforms.seed.value = clock % 10;
-  world.update(models.get(race.player.pilot).root.position, camera);
+  camera.getWorldDirection(tmp);
+  world.update(models.get(race.player.pilot).root.position, tmp);
   if (state === 'race' || state === 'results') {
     audio.update(race, listener, dt);
     if (state === 'race') hud.update(race);
@@ -409,10 +364,11 @@ function adapt(ms) {
   frames++;
   if (ms > 20) slow++;
   if (frames < 90) return;
-  if (slow > 45 && renderer.getPixelRatio() > 0.8) {
-    renderer.setPixelRatio(Math.max(0.8, renderer.getPixelRatio() * 0.85));
+  if (slow > 45 && pipeline.scale > 0.45) {
+    pipeline.scale = Math.max(0.45, pipeline.scale * 0.85);
     resize();
   }
+  else if (slow > 45) pipeline.reflections = false; // dernier recours
   frames = slow = 0;
 }
 
@@ -422,7 +378,7 @@ renderer.setAnimationLoop((now) => {
   adapt(now - last);
   last = now;
   if (state !== 'pause') tick(dt);
-  composer.render(dt);
+  pipeline.render(dt);
 });
 
 showPilot();
@@ -430,7 +386,7 @@ show('menu');
 
 if (import.meta.env.DEV) {
   window.game = {
-    get race() { return race; }, get audio() { return audio; }, get state() { return state; }, start, renderer, composer, scene, track, GameAudio, PILOTS,
-    advance(seconds) { for (let t = 0; t < seconds; t += 1 / 60) tick(1 / 60); composer.render(); },
+    get race() { return race; }, get audio() { return audio; }, get state() { return state; }, start, renderer, scene, pipeline, track, GameAudio, PILOTS, camera,
+    advance(seconds) { for (let t = 0; t < seconds; t += 1 / 60) tick(1 / 60); pipeline.render(1 / 60); },
   };
 }

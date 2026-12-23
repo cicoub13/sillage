@@ -1,23 +1,26 @@
 import * as THREE from 'three';
+import { tagPart } from './gbuffer.js';
+import { FLAMES } from './pipeline.js';
 
 const UP = new THREE.Vector3(0, 1, 0);
 const STEPS = 14, STRANDS = 3, FORKS = 4;
 const COUNT = STRANDS * STEPS + FORKS * 3;
 
 // Arc électrique ramifié entre deux réacteurs : cœur blanc, halo à la teinte de l'engin.
-export function createArc(hex) {
+export function createArc(hex, part) {
   const group = new THREE.Group();
-  const geo = new THREE.CylinderGeometry(1, 1, 1, 5, 1, true);
+  const geo = tagPart(new THREE.CylinderGeometry(1, 1, 1, 5, 1, true), part);
   const layer = (color, power, opacity) => {
     const m = new THREE.InstancedMesh(geo, new THREE.MeshBasicMaterial({
       color: new THREE.Color(color).multiplyScalar(power), transparent: true, opacity, blending: THREE.AdditiveBlending, depthWrite: false,
     }), COUNT);
     m.frustumCulled = false;
+    m.layers.enable(FLAMES);
     group.add(m);
     return m;
   };
   const tone = new THREE.Color(hex).lerp(new THREE.Color(0xfff2c0), 0.45);
-  const core = layer(0xffffff, 2.2, 0.95), halo = layer(tone, 1.1, 0.35);
+  const core = layer(0xffffff, 9, 0.95), halo = layer(tone, 2.6, 0.35);
   const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), mid = new THREE.Vector3(), d = new THREE.Vector3(), size = new THREE.Vector3();
   const from = new THREE.Vector3(), prev = new THREE.Vector3(), next = new THREE.Vector3(), span = new THREE.Vector3();
   const rand = (s) => (Math.random() - 0.5) * s;

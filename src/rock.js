@@ -1,68 +1,49 @@
 import * as THREE from 'three';
-import { hash, smooth, lerp } from './noise.js';
+import { shareUniforms } from './gbuffer.js';
 
-// Texture de détail raccordable : R relief rocheux, V taches, B grain fin.
-function detailTexture() {
-  const N = 512, data = new Uint8Array(N * N * 4);
-  const cell = (x, y, p, s) => hash(((x % p) + p) % p + s * 57, ((y % p) + p) % p + s * 13);
-  const noise = (u, v, p, s) => {
-    const x = u * p, y = v * p, ix = Math.floor(x), iy = Math.floor(y), fx = smooth(x - ix), fy = smooth(y - iy);
-    return lerp(lerp(cell(ix, iy, p, s), cell(ix + 1, iy, p, s), fx), lerp(cell(ix, iy + 1, p, s), cell(ix + 1, iy + 1, p, s), fx), fy);
-  };
-  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
-    const u = x / N, v = y / N;
-    let ridge = 0, amp = 0.5;
-    for (let o = 0; o < 5; o++) {
-      ridge += (1 - Math.abs(noise(u, v, 5 << o, o) * 2 - 1)) * amp;
-      amp *= 0.52;
-    }
-    const stain = noise(u, v, 4, 8) * 0.55 + noise(u, v, 11, 9) * 0.3 + noise(u, v, 37, 10) * 0.15;
-    const grain = noise(u, v, 128, 11) * 0.5 + hash(x, y) * 0.5;
-    data.set([ridge * 255, stain * 255, grain * 255, 255], (y * N + x) * 4);
-  }
-  const t = new THREE.DataTexture(data, N, N);
-  t.wrapS = t.wrapT = THREE.RepeatWrapping;
-  t.minFilter = THREE.LinearMipmapLinearFilter;
-  t.magFilter = THREE.LinearFilter;
-  t.generateMipmaps = true;
-  t.anisotropy = 8;
-  t.needsUpdate = true;
-  return t;
-}
-
-// Projection triplanaire en coordonnées monde : aucun étirement sur les falaises.
-export function createRockMaterial() {
-  const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.94 });
-  const detail = { value: detailTexture() };
+// Roche et sel : projection triplanaire en coordonnées monde, aucun étirement sur les falaises.
+// L'attribut « ground » vaut (sol, saumure) ; absent, il vaut zéro et la surface est rocheuse.
+export function createRockMaterial(surfaces) {
+  const mat = new THREE.MeshStandardMaterial({ vertexColors: true });
   mat.onBeforeCompile = (s) => {
-    s.uniforms.detail = detail;
+    shareUniforms(s);
+    s.uniforms.rockMap = { value: surfaces.rock.map };
+    s.uniforms.saltMap = { value: surfaces.salt.map };
     s.vertexShader = s.vertexShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vWp; varying vec3 vWn;')
-      .replace('#include <begin_vertex>', `#include <begin_vertex>
-        mat4 toWorld = modelMatrix;
-        #ifdef USE_INSTANCING
-          toWorld = modelMatrix * instanceMatrix;
-        #endif
-        vWp = (toWorld * vec4(transformed, 1.)).xyz;
-        vWn = mat3(toWorld) * objectNormal;`);
+      .replace('#include <common>', '#include <common>\nattribute vec2 ground; varying vec2 vGround;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvGround = ground;');
     s.fragmentShader = s.fragmentShader
-      .replace('#include <common>', `#include <common>
-        varying vec3 vWp; varying vec3 vWn; uniform sampler2D detail;
-        vec3 tri(vec3 p, vec3 w){ return texture2D(detail, p.zy).rgb * w.x + texture2D(detail, p.xz).rgb * w.y + texture2D(detail, p.xy).rgb * w.z; }`)
+      .replace('#include <normal_pars_fragment>', `#include <normal_pars_fragment>
+        varying vec2 vGround; uniform sampler2D rockMap, saltMap;
+        // Ajoute la pente à « slope » (repère monde) et rend relief et tache.
+        vec2 tri(vec3 p, vec3 w, float k, inout vec3 slope){
+          vec4 a = texture2D(rockMap, p.zy, -.7), b = texture2D(rockMap, p.xz, -.7), c = texture2D(rockMap, p.xy, -.7);
+          vec3 n = vec3(0., a.y * 2. - 1., a.x * 2. - 1.) * w.x + vec3(b.x * 2. - 1., 0., b.y * 2. - 1.) * w.y + vec3(c.xy * 2. - 1., 0.) * w.z;
+          slope += n * k; return a.ba * w.x + b.ba * w.y + c.ba * w.z; }`)
       .replace('#include <map_fragment>', `
-        vec3 tw = pow(abs(normalize(vWn)), vec3(4.)); tw /= tw.x + tw.y + tw.z;
-        vec3 near = tri(vWp / vec3(17., 11., 17.), tw), wide = tri(vWp / vec3(83., 47., 83.), tw);
-        float relief = near.r * .6 + wide.r * 1.5 + near.b * .07;
-        diffuseColor.rgb *= (.5 + near.r * .75) * (.6 + wide.g * .85) * (.86 + near.b * .28);`)
-      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
-        {
-          float fade = 1. - smoothstep(120., 900., length(vViewPosition));
-          vec3 px = dFdx(-vViewPosition), py = dFdy(-vViewPosition);
-          vec3 r1 = cross(py, normal), r2 = cross(normal, px);
-          float det = dot(px, r1);
-          vec3 grad = sign(det) * (dFdx(relief) * r1 + dFdy(relief) * r2) * 1.7 * fade;
-          normal = normalize(abs(det) * normal - grad);
-        }`);
+        vec3 slope = vec3(0.); float rough = .9; vec3 rockTone = vec3(1.), saltTone = vec3(1.); float saltRough = .8;
+        float ground = smoothstep(.6, 1., vGround.x);
+        if (vGround.x < .999) {
+          vec3 gn = normalize((vec4(vNormal, 0.) * viewMatrix).xyz), tw = pow(abs(gn), vec3(4.)); tw /= tw.x + tw.y + tw.z;
+          vec2 near = tri(vWorld / vec3(17., 11., 17.), tw, .75 * (1. - ground), slope), wide = tri(vWorld / vec3(83., 47., 83.), tw, .7 * (1. - ground), slope);
+          rockTone = vec3((.42 + near.x * .8) * (.6 + wide.y * .85) * (.8 + near.y * .4));
+          rough = 1. - near.x * .16 - wide.y * .18;
+        }
+        if (vGround.x > .6) {
+          vec4 a = texture2D(saltMap, vWorld.xz / 12., -.7), b = texture2D(saltMap, vWorld.zx / 47., -.7);
+          float mask = texture2D(rockMap, vWorld.xz / 210., -.7).a * .7 + texture2D(rockMap, vWorld.xz / 61., -.7).a * .3;
+          // Pellicule de saumure : lisse, sombre, presque un miroir en lumière rasante.
+          float wet = smoothstep(.5, .6, mask + vGround.y * .12) * vGround.y * (1. - a.a * .5);
+          slope += vec3(a.x * 2. - 1., 0., a.y * 2. - 1.) * .9 * ground * (1. - wet * .93);
+          slope += vec3(b.y * 2. - 1., 0., b.x * 2. - 1.) * .5 * ground * (1. - wet * .95);
+          saltTone = vec3(.78 + a.a * .34) * (.86 + b.a * .24) * (1. - wet * .42);
+          saltRough = mix(a.b, .13, wet);
+        }
+        diffuseColor.rgb *= mix(rockTone, saltTone, ground);
+        rough = mix(rough, saltRough, ground);`)
+      .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = rough;')
+      .replace('#include <normal_fragment_maps>', 'normal = normalize(normal + (viewMatrix * vec4(slope, 0.)).xyz);');
   };
+  mat.customProgramCacheKey = () => 'rock';
   return mat;
 }

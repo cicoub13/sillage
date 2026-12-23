@@ -1,47 +1,12 @@
 import * as THREE from 'three';
 import { createArc } from './arc.js';
-import { hash } from './noise.js';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { applySurface } from './surfaces.js';
+import { trackMotion, tagPart } from './gbuffer.js';
+import { FLAMES } from './pipeline.js';
 
 const UP = new THREE.Vector3(0, 1, 0);
 const v = new THREE.Vector3();
-
-// Tôle peinte : joints de panneaux, rayures, usure.
-let paintMap;
-function paintTexture() {
-  if (paintMap) return paintMap;
-  const cv = document.createElement('canvas');
-  cv.width = cv.height = 256;
-  const g = cv.getContext('2d');
-  g.fillStyle = '#fff';
-  g.fillRect(0, 0, 256, 256);
-  for (let i = 0; i < 16; i++) {
-    g.fillStyle = `rgba(60,50,60,${hash(i, 1) * 0.3})`;
-    g.fillRect((i % 4) * 64, (i >> 2) * 64, 64, 64);
-  }
-  g.strokeStyle = 'rgba(25,18,30,.75)';
-  g.lineWidth = 2;
-  for (let i = 0; i < 4; i++) {
-    g.strokeRect(i * 64, -4, 64, 264);
-    g.strokeRect(-4, i * 64, 264, 64);
-  }
-  for (let i = 0; i < 140; i++) {
-    g.fillStyle = i % 3 ? 'rgba(50,40,45,.4)' : 'rgba(255,255,255,.9)';
-    g.fillRect(hash(i, 2) * 256, hash(i, 3) * 256, 1 + hash(i, 4) * 3, 2 + hash(i, 5) * 16);
-  }
-  for (let i = 0; i < 60; i++) { // coulures de suie
-    const x = hash(i, 11) * 256, y = hash(i, 12) * 256, len = 14 + hash(i, 13) * 60;
-    const soot = g.createLinearGradient(0, y, 0, y + len);
-    soot.addColorStop(0, 'rgba(35,26,24,.45)');
-    soot.addColorStop(1, 'rgba(35,26,24,0)');
-    g.fillStyle = soot;
-    g.fillRect(x, y, 2 + hash(i, 14) * 9, len);
-  }
-  paintMap = new THREE.CanvasTexture(cv);
-  paintMap.wrapS = paintMap.wrapT = THREE.RepeatWrapping;
-  paintMap.repeat.set(2, 1);
-  paintMap.colorSpace = THREE.SRGBColorSpace;
-  return paintMap;
-}
 
 // Révolution autour de l'axe de marche ; profil [rayon, z] de l'avant (-z) vers l'arrière.
 // Jet de postcombustion : cœur vif, disques de Mach, bords fondus.
@@ -67,15 +32,20 @@ const box = (x, y, z) => new THREE.BoxGeometry(x, y, z);
 const tube = (points, r) =>
   new THREE.TubeGeometry(new THREE.CatmullRomCurve3(points.map((p) => new THREE.Vector3(...p))), 24, r, 10);
 
-export function createCraftModel(pilot) {
-  const std = (o) => new THREE.MeshStandardMaterial({ side: THREE.DoubleSide, ...o });
-  const skin = paintTexture();
-  const paint = std({ color: new THREE.Color(pilot.color).multiplyScalar(0.72), metalness: 0.55, roughness: 0.42, map: skin, bumpMap: skin, bumpScale: 1.5 });
-  const trim = std({ color: pilot.trim, metalness: 0.5, roughness: 0.45, map: skin, bumpMap: skin, bumpScale: 1.5 });
-  const steel = std({ color: 0x9a9aa6, metalness: 0.75, roughness: 0.38 });
-  const dark = std({ color: 0x24232b, metalness: 0.5, roughness: 0.6 });
-  const copper = std({ color: 0xb8703c, metalness: 0.8, roughness: 0.35 });
-  const glass = std({ color: 0x16323c, metalness: 0.9, roughness: 0.12 });
+// Deux matériaux pour tous les engins ; teinte, rugosité et métal sont portés par les sommets.
+let painted, bare;
+function createMaterials(surfaces) {
+  const std = () => new THREE.MeshStandardMaterial({ side: THREE.DoubleSide, vertexColors: true });
+  painted = applySurface(std(), surfaces.hull, { painted: true });
+  bare = applySurface(std(), surfaces.bare);
+}
+
+export function createCraftModel(pilot, surfaces) {
+  if (!painted) createMaterials(surfaces);
+  const tone = (material, color, metal, rough) => ({ material, color: new THREE.Color(color), metal, rough });
+  const paint = tone(painted, pilot.color, 0, 0.85), trim = tone(painted, pilot.trim, 0, 0.9);
+  const steel = tone(bare, 0xb4b4bc, 1, 0.75), dark = tone(bare, 0x3a3940, 0.9, 1.05);
+  const copper = tone(bare, 0xd98a55, 1, 0.62), glass = tone(bare, 0x0c1a20, 0, 0.12);
 
   const root = new THREE.Group();
   const add = (parent, geo, mat, x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0) => {
@@ -83,9 +53,11 @@ export function createCraftModel(pilot) {
     if (/^(Extrude|Shape)/.test(geo.type)) {
       const uv = geo.attributes.uv;
       for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * 0.12, uv.getY(i) * 0.24);
+    } else if (geo.type === 'BoxGeometry') {
+      const uv = geo.attributes.uv, { width, height, depth } = geo.parameters, size = Math.max(width, height, depth) * 0.12;
+      for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * size + 0.02, uv.getY(i) * size + 0.02);
     }
-    const o = new THREE.Mesh(geo, mat);
-    o.castShadow = true;
+    const o = new THREE.Mesh(geo, mat); // un « tone » est remplacé par un vrai matériau dans fuse()
     o.position.set(x, y, z);
     o.rotation.set(rx, ry, rz);
     parent.add(o);
@@ -317,6 +289,7 @@ export function createCraftModel(pilot) {
         flameMaterial(),
       );
       flame.position.set(fx, fy, fz);
+      flame.layers.enable(FLAMES);
       e.g.add(heat, flame);
       return { heat, flame, reach: 0.6 + fr * 0.75 };
     });
@@ -328,9 +301,50 @@ export function createCraftModel(pilot) {
   SLEDS[pilot.build.sled](sled);
   const sledZ = pilot.build.sledZ ?? 1.5;
 
-  const cables = engines.map(() => add(root, new THREE.CylinderGeometry(0.09, 0.09, 1, 6), dark));
+  // Fond les dizaines de pièces d'un bloc rigide en un ou deux maillages, étiquetés pour la vélocité.
+  const fuse = (node) => {
+    node.updateMatrixWorld(true);
+    const toNode = node.matrixWorld.clone().invert(), lots = new Map(), id = trackMotion(node.matrixWorld), old = [];
+    (function visit(o) {
+      if (o !== node && o.userData.rigid) return;
+      if (o.material?.isMaterial) tagPart(o.geometry, id); // tuyères, jets, voile : gardés tels quels
+      else if (o.material) {
+        const g = o.geometry.clone().applyMatrix4(toNode.clone().multiply(o.matrixWorld)), n = g.attributes.position.count, t = o.material;
+        if (!g.index) g.setIndex(Array.from({ length: n }, (_, i) => i));
+        g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(n * 3).map((_, i) => t.color.toArray()[i % 3]), 3));
+        g.setAttribute('pbr', new THREE.BufferAttribute(new Float32Array(n * 2).map((_, i) => (i % 2 ? t.metal : t.rough)), 2));
+        if (!lots.has(t.material)) lots.set(t.material, []);
+        lots.get(t.material).push(g);
+        old.push(o);
+      }
+      o.children.forEach(visit);
+    })(node);
+    for (const o of old) o.removeFromParent();
+    for (const [material, list] of lots) {
+      const m = new THREE.Mesh(tagPart(mergeGeometries(list), id), material);
+      m.castShadow = m.receiveShadow = true;
+      node.add(m);
+    }
+    return node;
+  };
+  for (const e of engines) {
+    if (e.rotor) {
+      e.rotor.userData.rigid = true;
+      fuse(e.rotor);
+    }
+    fuse(e.g);
+  }
+  fuse(sled);
+
+  const cables = engines.map(() => {
+    const g = new THREE.Group();
+    add(g, new THREE.CylinderGeometry(0.09, 0.09, 1, 6), dark);
+    root.add(g);
+    return fuse(g);
+  });
+  const body = trackMotion(root.matrixWorld);
   const arcs = (pilot.build.yokes ?? []).map(([a, b]) => {
-    const arc = createArc(pilot.color);
+    const arc = createArc(pilot.color, body);
     root.add(arc.group);
     return { a: engines[a], b: engines[b], arc };
   });
@@ -366,10 +380,10 @@ export function createCraftModel(pilot) {
         for (const { heat, flame, reach } of e.flames) {
           flame.scale.z = Math.max(0.1, (0.8 + power * 3.8) * reach * flicker);
           const u = flame.material.uniforms;
-          u.tone.value.copy(hot).multiplyScalar(c.boosting ? 1.7 : 1.1);
+          u.tone.value.copy(hot).multiplyScalar(c.boosting ? 5 : 3);
           u.burn.value = c.boosting ? 1 : c.throttle * 0.35;
           u.time.value = time + i;
-          heat.material.color.copy(hot).multiplyScalar(0.7 + power * 1.8);
+          heat.material.color.copy(hot).multiplyScalar(1.5 + power * 4.5);
         }
       });
       sled.position.set(-sway * 1.3, Math.sin(time * 2.2) * 0.12, sledZ);

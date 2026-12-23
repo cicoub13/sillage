@@ -1,18 +1,19 @@
 import * as THREE from 'three';
 import { createRockMaterial } from './rock.js';
+import { applySurface } from './surfaces.js';
+import { shared, EXTENT, SUN, SUN_COLOR } from './gbuffer.js';
 import { fbm, hash, lerp, clamp } from './noise.js';
 
-const SUN = new THREE.Vector3(-0.72, 0.34, 0.6).normalize();
-const HAZE = 0xb98f7c;
+const REACH = 120; // demi-côté de l'ombre rapprochée, en mètres
 const C = {
   salt: new THREE.Color(0xd8c4aa), dust: new THREE.Color(0x9c8068),
   rock: new THREE.Color(0x5a4d4c), rockLight: new THREE.Color(0x96796a),
   vein: new THREE.Color(0x4f918a), top: new THREE.Color(0xa88a74),
 };
 
-export function createWorld(scene, track, renderer) {
+export function createWorld(scene, track, renderer, surfaces) {
   const { samples, count, step } = track;
-  scene.fog = new THREE.Fog(HAZE, 250, 3300);
+  const lamps = []; // sources locales : { x, z, hex, power, radius }
 
   // Relief hors piste : moyenne pondérée des hauteurs de parois + bruit.
   const coarse = samples.filter((_, i) => i % 4 === 0);
@@ -35,7 +36,7 @@ export function createWorld(scene, track, renderer) {
     return sum / total + h * (0.72 + 0.56 * fbm(x / 60, z / 60)) + fbm(x / 130 + 50, z / 130) * 8 + mesa;
   }
 
-  const rockMat = createRockMaterial();
+  const rockMat = createRockMaterial(surfaces);
   const color = new THREE.Color();
   function paintRock(x, y, z, f) {
     const band = y / 13 + fbm(x / 70, z / 70) * 1.8;
@@ -56,7 +57,7 @@ export function createWorld(scene, track, renderer) {
   const CHUNK = 32;
   for (let start = 0; start < count; start += CHUNK) {
     const rows = Math.min(CHUNK, count - start) + 1;
-    const pos = [], col = [], idx = [];
+    const pos = [], col = [], ground = [], idx = [];
     for (let r = 0; r < rows; r++) {
       const i = (start + r) % count;
       const s = samples[i];
@@ -73,6 +74,7 @@ export function createWorld(scene, track, renderer) {
         }
         pos.push(x, y, z);
         col.push(color.r, color.g, color.b);
+        ground.push(c.side ? 0 : 1, c.side ? 0 : clamp((s.w - 30) / 22, 0, 1));
         if (r < rows - 1 && j < cross.length - 1) {
           const a = r * cross.length + j, b = a + cross.length;
           idx.push(a, a + 1, b, b, a + 1, b + 1);
@@ -82,6 +84,7 @@ export function createWorld(scene, track, renderer) {
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
     g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+    g.setAttribute('ground', new THREE.Float32BufferAttribute(ground, 2));
     g.setIndex(idx);
     g.computeVertexNormals();
     const m = new THREE.Mesh(g, rockMat);
@@ -104,9 +107,24 @@ export function createWorld(scene, track, renderer) {
     }
     g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
     g.computeVertexNormals();
-    const m = new THREE.Mesh(g, rockMat);
-    m.receiveShadow = true;
-    scene.add(m);
+    // Dalles partageant les mêmes sommets : seules celles à l'écran sont dessinées.
+    const TILE = 50, corner = new THREE.Vector3();
+    for (let tz = 0; tz < N; tz += TILE) for (let tx = 0; tx < N; tx += TILE) {
+      const idx = [], box = new THREE.Box3();
+      for (let z = tz; z < tz + TILE; z++) for (let x = tx; x < tx + TILE; x++) {
+        const a = z * (N + 1) + x, b = a + N + 1;
+        idx.push(a, b, a + 1, b, b + 1, a + 1);
+        box.expandByPoint(corner.fromBufferAttribute(p, a)).expandByPoint(corner.fromBufferAttribute(p, b + 1));
+      }
+      const tile = new THREE.BufferGeometry();
+      for (const name of ['position', 'normal', 'color']) tile.setAttribute(name, g.attributes[name]);
+      tile.setIndex(idx);
+      tile.boundingBox = box;
+      tile.boundingSphere = box.expandByScalar(20).getBoundingSphere(new THREE.Sphere());
+      const m = new THREE.Mesh(tile, rockMat);
+      m.receiveShadow = true;
+      scene.add(m);
+    }
   }
 
   const place = (obj, s, x = 0, y = 0) => {
@@ -116,7 +134,11 @@ export function createWorld(scene, track, renderer) {
     scene.add(obj);
     return f;
   };
-  const glow = (hex, k = 2) => new THREE.MeshBasicMaterial({ color: new THREE.Color(hex).multiplyScalar(k), fog: true });
+  const glow = (hex, k = 2) => new THREE.MeshBasicMaterial({ color: new THREE.Color(hex).multiplyScalar(k) });
+  const beacon = (s, x, hex, power, radius) => {
+    const f = track.at(s);
+    lamps.push({ x: f.x - f.tz * x, z: f.z + f.tx * x, hex, power, radius });
+  };
   // Teinte unie posée en couleur de sommet : la roche partage un seul matériau.
   const tint = (g, hex) => {
     color.setHex(hex);
@@ -125,7 +147,12 @@ export function createWorld(scene, track, renderer) {
     g.setAttribute('color', new THREE.BufferAttribute(a, 3));
     return g;
   };
-  const metal = new THREE.MeshStandardMaterial({ color: 0x2c2f3a, metalness: 0.5, roughness: 0.5 });
+  const metal = applySurface(new THREE.MeshStandardMaterial({ color: 0x4a4c55, metalness: 0.85, roughness: 0.55 }), surfaces.hull, { world: true, scale: 3, relief: 1.2 });
+  const solid = (geometry, material) => {
+    const m = new THREE.Mesh(geometry, material);
+    m.castShadow = m.receiveShadow = true;
+    return m;
+  };
 
   function roughen(g, amount) {
     const p = g.attributes.position;
@@ -141,8 +168,9 @@ export function createWorld(scene, track, renderer) {
   for (const o of track.pillars) {
     const height = 38 + o.r * 5;
     const m = new THREE.Mesh(tint(roughen(new THREE.CylinderGeometry(o.r * 0.45, o.r, height, 22, 26), 0.9), 0x8a7468), rockMat);
-    m.castShadow = true;
+    m.castShadow = m.receiveShadow = true;
     place(m, o.s, o.x, height / 2 - 1);
+    beacon(o.s, o.x, 0xffb03a, 0.9, o.r + 3);
     const ring = new THREE.Mesh(new THREE.TorusGeometry(o.r + 0.4, 0.22, 6, 20), glow(0xffb03a, 2.5));
     ring.rotation.x = Math.PI / 2;
     const pivot = new THREE.Group();
@@ -153,7 +181,7 @@ export function createWorld(scene, track, renderer) {
   for (const s of track.arches) {
     const w = track.at(s).w + 10;
     const m = new THREE.Mesh(tint(roughen(new THREE.TorusGeometry(w, 6, 16, 60, Math.PI), 0.3), 0x8a7468), rockMat);
-    m.castShadow = true;
+    m.castShadow = m.receiveShadow = true;
     place(m, s, 0, 6);
   }
 
@@ -178,10 +206,10 @@ export function createWorld(scene, track, renderer) {
     g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
     g.setIndex(idx);
     g.computeVertexNormals();
-    const vaultMat = createRockMaterial();
+    const vaultMat = createRockMaterial(surfaces);
     vaultMat.side = THREE.DoubleSide;
     const vault = new THREE.Mesh(tint(g, 0x6b5a55), vaultMat);
-    vault.castShadow = true;
+    vault.castShadow = vault.receiveShadow = true;
     scene.add(vault);
 
     track.rings.forEach((s, i) => {
@@ -189,6 +217,7 @@ export function createWorld(scene, track, renderer) {
       const ring = new THREE.Mesh(new THREE.TorusGeometry(1, 0.012, 5, 40, Math.PI), glow(i % 4 ? 0x2fd6c4 : 0xff7a4a, 2.2));
       ring.scale.set(f.w + 3.5, 25.5, 18);
       place(ring, s);
+      for (const x of [-0.8, -0.4, 0, 0.4, 0.8]) beacon(s, x * f.w, i % 4 ? 0x5fdccd : 0xff9a72, 0.4, 16);
     });
 
     for (const s of [track.tunnel.from, track.tunnel.to]) {
@@ -197,7 +226,7 @@ export function createWorld(scene, track, renderer) {
       const hole = new THREE.Path();
       hole.absellipse(0, 0, w, 26, 0, Math.PI, false);
       shape.holes.push(hole);
-      const portal = new THREE.Mesh(new THREE.ExtrudeGeometry(shape, { depth: 10, bevelEnabled: false }).translate(0, 0, -5), metal);
+      const portal = solid(new THREE.ExtrudeGeometry(shape, { depth: 10, bevelEnabled: false }).translate(0, 0, -5), metal);
       place(portal, s);
       const edge = new THREE.Mesh(new THREE.TorusGeometry(1, 0.02, 5, 40, Math.PI), glow(0xff7a4a, 3));
       edge.scale.set(w, 26, 330);
@@ -210,12 +239,12 @@ export function createWorld(scene, track, renderer) {
     const gate = new THREE.Group();
     const w = track.at(0).w + 6;
     for (const side of [-1, 1]) {
-      const leg = new THREE.Mesh(new THREE.BoxGeometry(5, 46, 7), metal);
+      const leg = solid(new THREE.BoxGeometry(5, 46, 7), metal);
       leg.position.set(side * w, 18, 0);
       leg.rotation.z = side * 0.14;
       gate.add(leg);
     }
-    const beam = new THREE.Mesh(new THREE.BoxGeometry(w * 2 + 2, 5, 6), metal);
+    const beam = solid(new THREE.BoxGeometry(w * 2 + 2, 5, 6), metal);
     beam.position.y = 38;
     const strip = new THREE.Mesh(new THREE.BoxGeometry(w * 2 - 4, 1, 6.4), glow(0x2fd6c4, 2.6));
     strip.position.y = 35;
@@ -224,14 +253,16 @@ export function createWorld(scene, track, renderer) {
     const line = new THREE.Mesh(new THREE.PlaneGeometry(68, 5).rotateX(-Math.PI / 2), glow(0xffffff, 0.9));
     place(line, 0, 0, 0.25);
 
+    for (const x of [-0.8, -0.4, 0, 0.4, 0.8]) beacon(0, x * w, 0x2fd6c4, 0.12, 14);
     const people = [];
+    const canvas = [0x2b6664, 0x9a4a38].map((c) => applySurface(new THREE.MeshStandardMaterial({ color: c, roughness: 0.5 }), surfaces.cloth, { world: true, scale: 5, relief: 1.5 }));
     for (let i = 0; i < 9; i++) {
       for (const side of [-1, 1]) {
         const s = -300 + i * 75;
         const f = track.at(s);
         const stand = new THREE.Group();
         for (let r = 0; r < 5; r++) {
-          const tier = new THREE.Mesh(new THREE.BoxGeometry(6, 5, 62), metal);
+          const tier = solid(new THREE.BoxGeometry(6, 5, 62), metal);
           tier.position.set(side * (r * 6), 5 + r * 4.5, 0);
           stand.add(tier);
           for (let n = 0; n < 34; n++) {
@@ -240,15 +271,15 @@ export function createWorld(scene, track, renderer) {
             people.push([f.x - f.tz * off + f.tx * along, f.y + 8.4 + r * 4.5, f.z + f.tx * off + f.tz * along]);
           }
         }
-        const roof = new THREE.Mesh(new THREE.BoxGeometry(36, 0.8, 66), new THREE.MeshStandardMaterial({ color: i % 2 ? 0x9a4a38 : 0x2b6664, roughness: 0.9 }));
+        const roof = solid(new THREE.BoxGeometry(36, 0.8, 66), canvas[i % 2]);
         roof.position.set(side * 14, 36, 0);
         roof.rotation.z = side * 0.16;
-        roof.castShadow = true;
         stand.add(roof);
         place(stand, s, side * (f.w + 14));
       }
     }
-    const crowd = new THREE.InstancedMesh(new THREE.CapsuleGeometry(0.32, 1, 2, 6), new THREE.MeshStandardMaterial({ roughness: 1 }), people.length);
+    const crowd = new THREE.InstancedMesh(new THREE.CapsuleGeometry(0.32, 1, 2, 6), applySurface(new THREE.MeshStandardMaterial({ roughness: 0.5 }), surfaces.cloth), people.length);
+    crowd.castShadow = crowd.receiveShadow = true;
     const m4 = new THREE.Matrix4();
     const tones = [0xb09a78, 0x8a4a38, 0x3f7d76, 0xa8a2a6, 0x54404e, 0x94743a];
     people.forEach(([x, y, z], i) => {
@@ -266,18 +297,20 @@ export function createWorld(scene, track, renderer) {
       for (const side of [-1, 1]) list.push([s, side, Math.abs(k) > 0.0026 && Math.sign(k) !== side]);
     }
     const posts = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.12, 0.2, 3.4, 6), metal, list.length);
-    const lamps = new THREE.InstancedMesh(new THREE.OctahedronGeometry(0.45), new THREE.MeshBasicMaterial(), list.length);
+    const bulbs = new THREE.InstancedMesh(new THREE.OctahedronGeometry(0.45), new THREE.MeshBasicMaterial(), list.length);
     const m4 = new THREE.Matrix4();
     list.forEach(([s, side, warn], i) => {
       const f = track.at(s);
       const off = side * (f.w - 0.5), x = f.x - f.tz * off, z = f.z + f.tx * off;
       posts.setMatrixAt(i, m4.makeTranslation(x, f.y + 1.7, z));
       const k = warn ? 1.9 : 1;
-      lamps.setMatrixAt(i, m4.makeScale(k, k * 1.6, k).setPosition(x, f.y + 3.9, z));
-      lamps.setColorAt(i, color.setHex(warn ? 0xff6a2a : 0x7df3e1).multiplyScalar(warn ? 4 : 1.8));
+      bulbs.setMatrixAt(i, m4.makeScale(k, k * 1.6, k).setPosition(x, f.y + 3.9, z));
+      bulbs.setColorAt(i, color.setHex(warn ? 0xff6a2a : 0x7df3e1).multiplyScalar(warn ? 9 : 5));
+      lamps.push({ x, z, hex: warn ? 0xff6a2a : 0x7df3e1, power: warn ? 0.8 : 0.3, radius: 4.5 });
     });
-    posts.frustumCulled = lamps.frustumCulled = false;
-    scene.add(posts, lamps);
+    posts.frustumCulled = bulbs.frustumCulled = false;
+    posts.castShadow = posts.receiveShadow = true;
+    scene.add(posts, bulbs);
   }
 
   // Éboulis au pied des parois, hors de la zone roulable.
@@ -304,94 +337,98 @@ export function createWorld(scene, track, renderer) {
       rocks.setMatrixAt(i, o.matrix);
     }
     rocks.frustumCulled = false;
-    rocks.receiveShadow = true;
+    rocks.castShadow = rocks.receiveShadow = true;
     scene.add(rocks);
   }
 
-  const sky = createSky(scene);
-
-  // Le ciel éclaire et se reflète dans les tôles.
-  const studio = new THREE.Scene();
-  studio.add(sky.children[0].clone());
-  scene.environment = new THREE.PMREMGenerator(renderer).fromScene(studio, 0, 1, 6000).texture;
-  scene.environmentIntensity = 0.75;
-
-  scene.add(new THREE.HemisphereLight(0xa9bbd6, 0x6a5344, 1.15));
-  const sun = new THREE.DirectionalLight(0xffd0a0, 4.4);
+  const sun = new THREE.DirectionalLight(SUN_COLOR, 1);
   sun.castShadow = true;
   sun.shadow.mapSize.set(2048, 2048);
-  Object.assign(sun.shadow.camera, { left: -170, right: 170, top: 170, bottom: -170, near: 10, far: 900 });
-  sun.shadow.bias = -0.0006;
-  sun.shadow.normalBias = 0.8;
+  Object.assign(sun.shadow.camera, { left: -REACH, right: REACH, top: REACH, bottom: -REACH, near: 10, far: 900 });
+  sun.shadow.bias = -0.0004;
+  sun.shadow.normalBias = 0.4;
+  sun.shadow.radius = 1.6;
   scene.add(sun, sun.target);
 
+  shared.farShadowMap.value = bakeFarShadow(renderer, scene);
+  Object.assign(shared, bakeSurroundings());
+
+  // Lumière du ciel et des balises, lue par tous les matériaux.
+  function bakeSurroundings() {
+    const N = 1024, cell = EXTENT / N, near = new Float32Array(N * N).fill(Infinity);
+    const sky = new Float32Array(N * N * 4), lamp = new Float32Array(N * N * 4);
+    const splat = (x, z, radius, fn) => {
+      const cx = (x / EXTENT + 0.5) * N - 0.5, cz = (z / EXTENT + 0.5) * N - 0.5, r = Math.ceil(radius / cell);
+      for (let j = Math.max(0, Math.round(cz) - r); j <= Math.min(N - 1, Math.round(cz) + r); j++) {
+        for (let i = Math.max(0, Math.round(cx) - r); i <= Math.min(N - 1, Math.round(cx) + r); i++) {
+          fn(j * N + i, Math.hypot((i - cx) * cell, (j - cz) * cell));
+        }
+      }
+    };
+    for (let i = 0; i < N * N; i++) sky.set([0, 1, 1, 0], i * 4);
+    samples.forEach((s, i) => {
+      const at = i * step, inside = Math.min(at - track.tunnel.from, track.tunnel.to - at);
+      splat(s.x, s.z, s.w + 60, (k, d) => {
+        if (d >= near[k]) return;
+        near[k] = d;
+        // Ciel visible depuis le fond d'une tranchée
+        const a = Math.max(2, s.w - d), b = s.w + d;
+        const open = d > s.w + 40 ? 1 : (a / Math.hypot(a, s.h) + b / Math.hypot(b, s.h)) / 2;
+        const dark = d < s.w + 9 ? clamp(1 - Math.exp(-(inside + 10) / 32), 0, 1) * 0.97 : 0;
+        sky.set([s.y, s.y + s.h, open, dark], k * 4);
+      });
+    });
+    const shine = (x, z, hex, power, radius) => {
+      color.setHex(hex);
+      splat(x, z, radius * 4, (k, d) => {
+        const e = (power * Math.exp(-0.9 * d / radius)) / (1 + (d / radius) ** 2);
+        lamp[k * 4] += color.r * e; lamp[k * 4 + 1] += color.g * e; lamp[k * 4 + 2] += color.b * e;
+      });
+    };
+    for (const l of lamps) shine(l.x, l.z, l.hex, l.power, l.radius);
+    const texture = (data) => {
+      const half = new Uint16Array(data.length);
+      for (let i = 0; i < data.length; i++) half[i] = THREE.DataUtils.toHalfFloat(data[i]);
+      const t = new THREE.DataTexture(half, N, N, THREE.RGBAFormat, THREE.HalfFloatType);
+      t.minFilter = t.magFilter = THREE.LinearFilter;
+      t.needsUpdate = true;
+      return { value: t };
+    };
+    return { skyMap: texture(sky), lampMap: texture(lamp) };
+  }
+
+  const q = sun.position.clone().set(0, 0, 0), light = new THREE.Matrix4().lookAt(SUN, q, new THREE.Vector3(0, 1, 0)), unlight = light.clone().invert();
+  const texel = (REACH * 2) / 2048;
   return {
-    update(focus, camera) {
-      sun.target.position.copy(focus);
-      sun.position.copy(focus).addScaledVector(SUN, 450);
-      sky.position.copy(camera.position);
+    update(focus, ahead) {
+      // Le cadre d'ombre avance d'un texel entier à la fois : les bords ne grouillent pas.
+      q.copy(focus).addScaledVector(ahead, REACH * 0.6).applyMatrix4(unlight);
+      q.x = Math.round(q.x / texel) * texel;
+      q.y = Math.round(q.y / texel) * texel;
+      sun.target.position.copy(q.applyMatrix4(light));
+      sun.position.copy(q).addScaledVector(SUN, 450);
     },
   };
 }
 
-function createSky(scene) {
-  const group = new THREE.Group();
-  const dome = new THREE.Mesh(
-    new THREE.SphereGeometry(5000, 32, 24),
-    new THREE.ShaderMaterial({
-      side: THREE.BackSide, depthWrite: false, fog: false,
-      uniforms: { sun: { value: SUN } },
-      vertexShader: 'varying vec3 d; void main(){ d = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.); }',
-      fragmentShader: `varying vec3 d; uniform vec3 sun;
-        float h(vec3 p){ return fract(sin(dot(p, vec3(12.9, 78.2, 37.7))) * 43758.5); }
-        float h2(vec2 p){ return fract(sin(dot(p, vec2(12.9, 78.2))) * 43758.5); }
-        float vn(vec2 p){ vec2 i = floor(p), f = fract(p); f = f * f * (3. - 2. * f);
-          return mix(mix(h2(i), h2(i + vec2(1,0)), f.x), mix(h2(i + vec2(0,1)), h2(i + 1.), f.x), f.y); }
-        void main(){
-          vec3 n = normalize(d); float y = max(n.y, 0.);
-          vec3 c = mix(vec3(.50,.29,.21), vec3(.24,.21,.27), smoothstep(0., .24, y));
-          c = mix(c, vec3(.025,.07,.13), smoothstep(.12, .75, y));
-          float cl = 0., am = .5; vec2 q = n.xz / (y + .12) * vec2(1.1, 3.);
-          for (int i = 0; i < 5; i++) { cl += am * vn(q); q = q * 2.1 + 7.; am *= .5; }
-          c = mix(c, vec3(.72,.46,.34), smoothstep(.5, .85, cl) * .5 * smoothstep(.02, .15, y) * (1. - smoothstep(.4, .8, y)));
-          float s = max(dot(n, sun), 0.);
-          c += vec3(1.,.55,.3) * (pow(s, 6.) * .28 + pow(s, 90.) * .7) + vec3(4.,3.,2.) * smoothstep(.9993, .9996, s);
-          c += step(.9985, h(floor(n * 260.))) * smoothstep(.3, .8, y) * .7;
-          gl_FragColor = vec4(c, 1.);
-          #include <colorspace_fragment>
-        }`,
-    }),
-  );
-  dome.renderOrder = -3;
-
-  // Ossa, la géante annelée
-  const planet = new THREE.Group();
-  const light = 'float l = smoothstep(-.15, .8, dot(normalize(n), normalize(vec3(-.8,.2,.5))));';
-  const ball = new THREE.Mesh(new THREE.SphereGeometry(560, 48, 32), new THREE.ShaderMaterial({
-    transparent: true, depthWrite: false,
-    vertexShader: 'varying vec3 n; varying vec3 p; void main(){ n = mat3(modelMatrix) * normal; p = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.); }',
-    fragmentShader: `varying vec3 n; varying vec3 p; void main(){ ${light}
-      float b = sin(p.y * .035) * .5 + sin(p.y * .09 + sin(p.x * .01)) * .3;
-      vec3 c = mix(vec3(.20,.50,.52), vec3(.75,.72,.62), b * .5 + .5);
-      gl_FragColor = vec4(c, l * .75);
-      #include <colorspace_fragment>
-    }`,
-  }));
-  const ring = new THREE.Mesh(new THREE.RingGeometry(760, 1180, 96, 1), new THREE.ShaderMaterial({
-    transparent: true, depthWrite: false, side: THREE.DoubleSide,
-    vertexShader: 'varying vec2 p; void main(){ p = position.xy; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.); }',
-    fragmentShader: `varying vec2 p; void main(){ float r = length(p);
-      float a = (.35 + .3 * sin(r * .06) * sin(r * .017)) * smoothstep(760., 790., r) * smoothstep(1180., 1140., r);
-      gl_FragColor = vec4(.95, .78, .66, a * .8);
-      #include <colorspace_fragment>
-    }`,
-  }));
-  ring.rotation.set(1.35, 0.35, 0);
-  ball.renderOrder = -2;
-  ring.renderOrder = -1;
-  planet.add(ball, ring);
-  planet.position.set(3300, 1650, -2500);
-  group.add(dome, planet);
-  scene.add(group);
-  return group;
+// Ombre portée de tout le décor, calculée une seule fois : relief ombré jusqu'à l'horizon.
+function bakeFarShadow(renderer, scene) {
+  const map = new THREE.WebGLRenderTarget(4096, 2048);
+  map.depthTexture = new THREE.DepthTexture(4096, 2048, THREE.UnsignedIntType);
+  map.depthTexture.compareFunction = THREE.LessEqualCompare;
+  map.depthTexture.minFilter = map.depthTexture.magFilter = THREE.LinearFilter;
+  const cam = new THREE.OrthographicCamera(-2350, 2350, 1050, -1050, 10, 6000);
+  cam.position.copy(SUN).multiplyScalar(3000);
+  cam.lookAt(0, 0, 0);
+  cam.updateMatrixWorld();
+  shared.farShadowMatrix.value.set(0.5, 0, 0, 0.5, 0, 0.5, 0, 0.5, 0, 0, 0.5, 0.5 - 4 / 5990, 0, 0, 0, 1) // marge de 4 m contre l'auto-ombrage
+    .multiply(cam.projectionMatrix).multiply(cam.matrixWorldInverse);
+  scene.overrideMaterial = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide });
+  renderer.setRenderTarget(map);
+  renderer.clear();
+  renderer.render(scene, cam);
+  renderer.setRenderTarget(null);
+  scene.overrideMaterial.dispose();
+  scene.overrideMaterial = null;
+  return map.depthTexture;
 }
